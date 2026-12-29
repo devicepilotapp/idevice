@@ -174,6 +174,30 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
         self.recv_from_channel(REPLY_CHANNEL).await
     }
 
+    /// Waits for the device's reply to an object sent with `expect_reply`, and
+    /// returns its body even when it is empty.
+    ///
+    /// [`Self::recv`] skips empty dictionaries as keepalives, but some requests
+    /// are answered with nothing else: there the reply itself is the answer.
+    /// Messages on the reply channel that are not replies are skipped.
+    pub async fn recv_reply(&mut self) -> Result<plist::Value, IdeviceError> {
+        loop {
+            match self.take_buffered(REPLY_CHANNEL)? {
+                Some(msg) if msg.flags & u32::from(XPCFlag::Reply) != 0 => {
+                    return Ok(msg
+                        .message
+                        .unwrap_or_else(|| Dictionary::new().into())
+                        .to_plist());
+                }
+                Some(_) => continue,
+                None => {
+                    let chunk = self.h2_client.read(REPLY_CHANNEL).await?;
+                    self.partial.entry(REPLY_CHANNEL).or_default().extend(chunk);
+                }
+            }
+        }
+    }
+
     pub async fn recv_root(&mut self) -> Result<plist::Value, IdeviceError> {
         self.recv_from_channel(ROOT_CHANNEL).await
     }
@@ -380,4 +404,82 @@ fn xpc_body_len(buf: &[u8]) -> usize {
     u64::from_le_bytes([
         buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
     ]) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http2::frame::{DataFrame, HttpFrame};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn on_reply_channel(flags: XPCFlag, body: Option<Dictionary>) -> Vec<u8> {
+        let msg = XPCMessage::new(Some(flags), body.map(XPCObject::Dictionary), Some(1));
+        DataFrame {
+            stream_id: REPLY_CHANNEL,
+            payload: msg.encode(1).unwrap(),
+            end_stream: false,
+        }
+        .serialize()
+    }
+
+    /// A client whose device sends `frames` and then stays silent.
+    async fn client_hearing(frames: Vec<Vec<u8>>) -> RemoteXpcClient<tokio::io::DuplexStream> {
+        let (ours, mut device) = tokio::io::duplex(65536);
+        tokio::spawn(async move {
+            for frame in frames {
+                device.write_all(&frame).await.unwrap();
+            }
+            let mut sink = Vec::new();
+            let _ = device.read_to_end(&mut sink).await;
+        });
+        RemoteXpcClient::new(ours).await.unwrap()
+    }
+
+    fn reply_flags() -> XPCFlag {
+        XPCFlag::AlwaysSet | XPCFlag::DataFlag | XPCFlag::Reply
+    }
+
+    async fn within<T>(f: impl Future<Output = T>) -> Option<T> {
+        tokio::time::timeout(std::time::Duration::from_millis(200), f)
+            .await
+            .ok()
+    }
+
+    #[tokio::test]
+    async fn an_empty_reply_is_a_reply() {
+        let mut client = client_hearing(vec![
+            // What the device sends as the channel opens is no reply.
+            on_reply_channel(XPCFlag::InitHandshake | XPCFlag::AlwaysSet, None),
+            on_reply_channel(reply_flags(), Some(Dictionary::new())),
+        ])
+        .await;
+        let reply = within(client.recv_reply())
+            .await
+            .expect("no reply")
+            .unwrap();
+        assert!(reply.as_dictionary().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_a_body_is_returned_whole() {
+        let mut body = Dictionary::new();
+        body.insert("answer".into(), XPCObject::String("yes".into()));
+        let mut client = client_hearing(vec![on_reply_channel(reply_flags(), Some(body))]).await;
+        let reply = within(client.recv_reply())
+            .await
+            .expect("no reply")
+            .unwrap();
+        let answer = reply.as_dictionary().unwrap().get("answer").unwrap();
+        assert_eq!(answer.as_string(), Some("yes"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_message_that_is_no_reply_is_not_taken_for_one() {
+        let mut client = client_hearing(vec![on_reply_channel(
+            XPCFlag::AlwaysSet | XPCFlag::DataFlag,
+            Some(Dictionary::new()),
+        )])
+        .await;
+        assert!(within(client.recv_reply()).await.is_none());
+    }
 }
