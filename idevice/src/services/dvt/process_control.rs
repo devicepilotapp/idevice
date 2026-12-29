@@ -60,61 +60,56 @@ fn parse_u64_value(value: &Value) -> Option<u64> {
     }
 }
 
-fn extract_ns_error_message(value: &Value) -> Option<String> {
-    let dict = match value {
-        Value::Dictionary(dict) => dict,
-        _ => return None,
-    };
+/// What an archived `NSError` says went wrong: its failure reason, or its description, or where it has neither
+/// that of the error underlying it. `None` if `archive` is not an `NSError`'s.
+///
+/// Read from the archive itself, as `ns_keyed_archive` has no `NSError` and decodes one to text without its strings.
+fn ns_error_reason(archive: &[u8]) -> Option<String> {
+    let archive: Value = plist::from_bytes(archive).ok()?;
+    let archive = archive.as_dictionary()?;
+    let objects = archive.get("$objects")?.as_array()?;
+    let follow = |value: &Value| objects.get(value.as_uid()?.get() as usize);
 
-    let user_info = match dict.get("NSUserInfo") {
-        Some(Value::Array(items)) => items,
-        _ => {
-            return dict
-                .get("NSLocalizedDescription")
-                .and_then(Value::as_string)
-                .map(ToOwned::to_owned);
+    let mut error = follow(archive.get("$top")?.as_dictionary()?.get("root")?)?;
+    // An error underlies another at most a few times over; an archive may say otherwise.
+    for _ in 0..8 {
+        let fields = error.as_dictionary()?;
+        let class = follow(fields.get("$class")?)?.as_dictionary()?;
+        if class.get("$classname")?.as_string()? != "NSError" {
+            return None;
         }
-    };
-
-    let mut description = dict
-        .get("NSLocalizedDescription")
-        .and_then(Value::as_string)
-        .map(ToOwned::to_owned);
-    let mut reason = dict
-        .get("NSLocalizedFailureReason")
-        .and_then(Value::as_string)
-        .map(ToOwned::to_owned);
-
-    for entry in user_info {
-        let Value::Dictionary(item) = entry else {
-            continue;
+        let info = follow(fields.get("NSUserInfo")?)?.as_dictionary()?;
+        let keys = info.get("NS.keys")?.as_array()?;
+        let values = info.get("NS.objects")?.as_array()?;
+        let said = |name: &str| {
+            keys.iter()
+                .zip(values)
+                .find(|(key, _)| follow(key).and_then(Value::as_string) == Some(name))
+                .and_then(|(_, value)| follow(value))
         };
-
-        let key = item.get("key").and_then(Value::as_string);
-        let value = item.get("value");
-
-        match (key, value) {
-            (Some("NSLocalizedDescription"), Some(Value::String(s))) if description.is_none() => {
-                description = Some(s.clone());
+        for name in ["NSLocalizedFailureReason", "NSLocalizedDescription"] {
+            if let Some(reason) = said(name).and_then(Value::as_string) {
+                return Some(reason.to_owned());
             }
-            (Some("NSLocalizedFailureReason"), Some(Value::String(s))) if reason.is_none() => {
-                reason = Some(s.clone());
-            }
-            (Some("NSUnderlyingError"), Some(v)) => {
-                if let Some(message) = extract_ns_error_message(v) {
-                    return Some(message);
-                }
-            }
-            _ => {}
         }
+        error = said("NSUnderlyingError")?;
     }
+    None
+}
 
-    match (description, reason) {
-        (Some(description), Some(reason)) => Some(format!("{description}: {reason}")),
-        (Some(description), None) => Some(description),
-        (None, Some(reason)) => Some(reason),
-        (None, None) => None,
+/// The PID a launch was answered with, or the reason the device gave for refusing it.
+fn launched_pid(answer: Option<&Value>, archive: Option<&[u8]>) -> Result<u64, IdeviceError> {
+    if let Some(pid) = answer.and_then(parse_u64_value) {
+        return Ok(pid);
     }
+    if let Some(reason) = archive.and_then(ns_error_reason) {
+        warn!("Launch failed: {reason}");
+        return Err(IdeviceError::InternalError(reason));
+    }
+    warn!("PID wasn't parseable: {answer:?}");
+    Err(IdeviceError::UnexpectedResponse(
+        "expected integer PID in launch app response".into(),
+    ))
 }
 
 impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
@@ -151,7 +146,8 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
     /// * `Err(IdeviceError)` - If launch fails
     ///
     /// # Errors
-    /// * `IdeviceError::UnexpectedResponse("unexpected response".into())` if server response is invalid
+    /// * `IdeviceError::InternalError` with the device's own reason if it refuses to launch the app
+    /// * `IdeviceError::UnexpectedResponse` if the response is neither a PID nor an error
     /// * Other communication or serialization errors
     pub async fn launch_app(
         &mut self,
@@ -161,60 +157,21 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
         start_suspended: bool,
         kill_existing: bool,
     ) -> Result<u64, IdeviceError> {
-        let method = Value::String(
-            "launchSuspendedProcessWithDevicePath:bundleIdentifier:environment:arguments:options:"
-                .into(),
-        );
         let options = crate::plist!(dict {
            "StartSuspendedKey": start_suspended,
             "KillExisting": kill_existing
         });
-
-        let env_vars = match env_vars {
-            Some(e) => e,
-            None => Dictionary::new(),
-        };
-        let arguments = match arguments {
-            Some(a) => a,
-            None => Dictionary::new(),
-        };
-
-        let res = self
-            .channel
-            .call_method_with_reply(
-                Some(method),
-                Some(vec![
-                    AuxValue::archived_value(""),
-                    AuxValue::archived_value(bundle_id.into()),
-                    AuxValue::archived_value(env_vars),
-                    AuxValue::archived_value(Value::Array(
-                        arguments
-                            .into_iter()
-                            .map(|(_, value)| value)
-                            .collect::<Vec<_>>(),
-                    )),
-                    AuxValue::archived_value(options),
-                ]),
-            )
-            .await?;
-
-        match res.data {
-            Some(Value::Integer(p)) => match p.as_unsigned() {
-                Some(p) => Ok(p),
-                None => {
-                    warn!("PID wasn't unsigned");
-                    Err(IdeviceError::UnexpectedResponse(
-                        "launch response PID was not an unsigned integer".into(),
-                    ))
-                }
-            },
-            _ => {
-                warn!("Did not get integer response");
-                Err(IdeviceError::UnexpectedResponse(
-                    "expected integer PID in launch app response".into(),
-                ))
-            }
-        }
+        self.launch_with_options(
+            bundle_id,
+            env_vars.unwrap_or_default(),
+            arguments
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect(),
+            options,
+        )
+        .await
     }
 
     /// Launches a process with fully customisable options.
@@ -254,22 +211,7 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
                 ]),
             )
             .await?;
-        match res.data {
-            Some(v) => parse_u64_value(&v).ok_or_else(|| {
-                if let Some(message) = extract_ns_error_message(&v) {
-                    warn!("Launch failed: {message}");
-                    return IdeviceError::InternalError(message);
-                }
-                warn!("PID wasn't parseable: {v:?}");
-                IdeviceError::UnexpectedResponse("unexpected response".into())
-            }),
-            _ => {
-                warn!("Did not get integer response from launchSuspendedProcess");
-                Err(IdeviceError::UnexpectedResponse(
-                    "unexpected response".into(),
-                ))
-            }
-        }
+        launched_pid(res.data.as_ref(), res.raw_data.as_deref())
     }
 
     /// Kills a running process
@@ -331,6 +273,92 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
                     "expected boolean in disable memory limit response".into(),
                 ))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plist::Uid;
+
+    fn uid(n: u64) -> Value {
+        Value::Uid(Uid::new(n))
+    }
+
+    /// An archived `NSError`, laid out as a device sends it, whose user info is `info`, with an underlying error
+    /// whose failure reason is "underneath".
+    fn error(info: &[&str]) -> Vec<u8> {
+        let mut objects = vec![
+            Value::String("$null".into()),
+            crate::plist!({ "$class": uid(2), "NSCode": 2, "NSUserInfo": uid(3) }),
+            crate::plist!({ "$classname": "NSError", "$classes": ["NSError", "NSObject"] }),
+            Value::Boolean(false),
+            Value::String("NSUnderlyingError".into()),
+            crate::plist!({ "$class": uid(2), "NSCode": 4, "NSUserInfo": uid(6) }),
+            crate::plist!({ "NS.keys": [uid(7)], "NS.objects": [uid(8)] }),
+            Value::String("NSLocalizedFailureReason".into()),
+            Value::String("underneath".into()),
+        ];
+        let (mut keys, mut values) = (vec![uid(4)], vec![uid(5)]);
+        for name in info {
+            keys.push(uid(objects.len() as u64));
+            objects.push(Value::String((*name).into()));
+            values.push(uid(objects.len() as u64));
+            objects.push(Value::String(format!("the {name}")));
+        }
+        objects[3] = crate::plist!({ "NS.keys": keys, "NS.objects": values });
+        archive(objects)
+    }
+
+    fn archive(objects: Vec<Value>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        crate::plist!({ "$top": { "root": uid(1) }, "$objects": objects })
+            .to_writer_binary(&mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    fn reason(archive: &[u8]) -> String {
+        // What `ns_keyed_archive` makes of an error is no PID.
+        let decoded = Value::String("{ NSCode: 2, NSUserInfo: Uid(?) }".into());
+        match launched_pid(Some(&decoded), Some(archive)) {
+            Err(IdeviceError::InternalError(reason)) => reason,
+            other => panic!("expected the device's reason, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_launch_answered_with_a_pid_is_that_pid() {
+        for pid in [Value::Integer(42.into()), Value::String("42".into())] {
+            assert_eq!(launched_pid(Some(&pid), None).unwrap(), 42);
+        }
+    }
+
+    #[test]
+    fn a_refused_launch_tells_the_devices_reason() {
+        assert_eq!(
+            reason(&error(&[
+                "NSLocalizedDescription",
+                "NSLocalizedFailureReason"
+            ])),
+            "the NSLocalizedFailureReason"
+        );
+        assert_eq!(
+            reason(&error(&["NSLocalizedDescription"])),
+            "the NSLocalizedDescription"
+        );
+        assert_eq!(reason(&error(&[])), "underneath");
+    }
+
+    #[test]
+    fn an_answer_that_is_neither_is_unexpected() {
+        let text = archive(vec![Value::Boolean(false), Value::String("text".into())]);
+        for archive in [None, Some(text.as_slice()), Some(b"junk".as_slice())] {
+            assert!(matches!(
+                launched_pid(Some(&Value::Boolean(true)), archive),
+                Err(IdeviceError::UnexpectedResponse(_))
+            ));
         }
     }
 }
