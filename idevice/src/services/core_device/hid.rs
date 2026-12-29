@@ -540,6 +540,32 @@ impl<R: ReadWrite> IndigoHidClient<R> {
         self.inner.send_object(msg, false).await
     }
 
+    /// Waits until the device has taken every event sent before this call.
+    ///
+    /// Events are sent one-way, so a device that does not take them says
+    /// nothing. A barrier is an event it answers: the release of keyboard usage
+    /// 0, which no key has. Bound it with a timeout, as a device that does not
+    /// take input may never answer.
+    pub async fn barrier(&mut self) -> Result<(), IdeviceError> {
+        let mut payload = Dictionary::new();
+        payload.insert("usageCode".into(), XPCObject::UInt64(0));
+        payload.insert("state".into(), XPCObject::UInt64(ButtonState::Up.raw()));
+        let mut msg = Dictionary::new();
+        msg.insert(
+            "messageType".into(),
+            XPCObject::String("IndigoKeyboardButtonEvent".into()),
+        );
+        msg.insert("payload".into(), XPCObject::Dictionary(payload));
+        msg.insert("isBarrier".into(), XPCObject::Bool(true));
+        msg.insert(
+            "featureIdentifier".into(),
+            XPCObject::String(obf!("com.apple.coredevice.feature.remote.hid.keyboard").into()),
+        );
+        self.inner.send_object(msg, true).await?;
+        self.inner.recv_reply().await?;
+        Ok(())
+    }
+
     /// Send an `IndigoButtonEvent`: a single hardware-button state change.
     ///
     /// * `usage_page` - HID usage page (e.g. `0x0C` Consumer for media keys,
