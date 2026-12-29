@@ -60,8 +60,9 @@ fn parse_u64_value(value: &Value) -> Option<u64> {
     }
 }
 
-/// What an archived `NSError` says went wrong: its failure reason, or its description, or where it has neither
-/// that of the error underlying it. `None` if `archive` is not an `NSError`'s.
+/// What an archived `NSError` says went wrong: the failure reason, or the description, of the innermost of the
+/// errors under it that has one. The outer ones only say that the request failed. `None` if `archive` is not an
+/// `NSError`'s.
 ///
 /// Read from the archive itself, as `ns_keyed_archive` has no `NSError` and decodes one to text without its strings.
 fn ns_error_reason(archive: &[u8]) -> Option<String> {
@@ -70,6 +71,7 @@ fn ns_error_reason(archive: &[u8]) -> Option<String> {
     let objects = archive.get("$objects")?.as_array()?;
     let follow = |value: &Value| objects.get(value.as_uid()?.get() as usize);
 
+    let mut reason = None;
     let mut error = follow(archive.get("$top")?.as_dictionary()?.get("root")?)?;
     // An error underlies another at most a few times over; an archive may say otherwise.
     for _ in 0..8 {
@@ -87,14 +89,16 @@ fn ns_error_reason(archive: &[u8]) -> Option<String> {
                 .find(|(key, _)| follow(key).and_then(Value::as_string) == Some(name))
                 .and_then(|(_, value)| follow(value))
         };
-        for name in ["NSLocalizedFailureReason", "NSLocalizedDescription"] {
-            if let Some(reason) = said(name).and_then(Value::as_string) {
-                return Some(reason.to_owned());
-            }
+        reason = said("NSLocalizedFailureReason")
+            .or_else(|| said("NSLocalizedDescription"))
+            .and_then(Value::as_string)
+            .or(reason);
+        match said("NSUnderlyingError") {
+            Some(underlying) => error = underlying,
+            None => break,
         }
-        error = said("NSUnderlyingError")?;
     }
-    None
+    reason.map(ToOwned::to_owned)
 }
 
 /// The PID a launch was answered with, or the reason the device gave for refusing it.
@@ -286,28 +290,35 @@ mod tests {
         Value::Uid(Uid::new(n))
     }
 
-    /// An archived `NSError`, laid out as a device sends it, whose user info is `info`, with an underlying error
-    /// whose failure reason is "underneath".
-    fn error(info: &[&str]) -> Vec<u8> {
+    /// An archived `NSError`, laid out as a device sends it: the first of `errors` with the next one underlying it, and
+    /// so on, each with the given entries in its user info.
+    fn error(errors: &[&[&str]]) -> Vec<u8> {
         let mut objects = vec![
             Value::String("$null".into()),
-            crate::plist!({ "$class": uid(2), "NSCode": 2, "NSUserInfo": uid(3) }),
-            crate::plist!({ "$classname": "NSError", "$classes": ["NSError", "NSObject"] }),
             Value::Boolean(false),
+            crate::plist!({ "$classname": "NSError", "$classes": ["NSError", "NSObject"] }),
             Value::String("NSUnderlyingError".into()),
-            crate::plist!({ "$class": uid(2), "NSCode": 4, "NSUserInfo": uid(6) }),
-            crate::plist!({ "NS.keys": [uid(7)], "NS.objects": [uid(8)] }),
-            Value::String("NSLocalizedFailureReason".into()),
-            Value::String("underneath".into()),
         ];
-        let (mut keys, mut values) = (vec![uid(4)], vec![uid(5)]);
-        for name in info {
-            keys.push(uid(objects.len() as u64));
-            objects.push(Value::String((*name).into()));
-            values.push(uid(objects.len() as u64));
-            objects.push(Value::String(format!("the {name}")));
+        let mut at = 1;
+        for (depth, names) in errors.iter().enumerate() {
+            let (mut keys, mut values) = (Vec::new(), Vec::new());
+            for name in *names {
+                keys.push(uid(objects.len() as u64));
+                objects.push(Value::String((*name).into()));
+                values.push(uid(objects.len() as u64));
+                objects.push(Value::String(format!("{name} {depth}")));
+            }
+            let next = objects.len();
+            if depth + 1 < errors.len() {
+                objects.push(Value::Boolean(false));
+                keys.push(uid(3));
+                values.push(uid(next as u64));
+            }
+            let info = objects.len() as u64;
+            objects.push(crate::plist!({ "NS.keys": keys, "NS.objects": values }));
+            objects[at] = crate::plist!({ "$class": uid(2), "NSCode": 2, "NSUserInfo": uid(info) });
+            at = next;
         }
-        objects[3] = crate::plist!({ "NS.keys": keys, "NS.objects": values });
         archive(objects)
     }
 
@@ -337,18 +348,16 @@ mod tests {
 
     #[test]
     fn a_refused_launch_tells_the_devices_reason() {
+        const REASON: &str = "NSLocalizedFailureReason";
+        const DESCRIPTION: &str = "NSLocalizedDescription";
+        let told = |errors: &[&[&str]]| reason(&error(errors));
+        assert_eq!(told(&[&[DESCRIPTION, REASON]]), format!("{REASON} 0"));
+        assert_eq!(told(&[&[DESCRIPTION]]), format!("{DESCRIPTION} 0"));
         assert_eq!(
-            reason(&error(&[
-                "NSLocalizedDescription",
-                "NSLocalizedFailureReason"
-            ])),
-            "the NSLocalizedFailureReason"
+            told(&[&[REASON], &[REASON], &[REASON]]),
+            format!("{REASON} 2")
         );
-        assert_eq!(
-            reason(&error(&["NSLocalizedDescription"])),
-            "the NSLocalizedDescription"
-        );
-        assert_eq!(reason(&error(&[])), "underneath");
+        assert_eq!(told(&[&[REASON], &[]]), format!("{REASON} 0"));
     }
 
     #[test]
