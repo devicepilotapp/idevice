@@ -221,7 +221,7 @@ impl<R: ReadWrite> Http2Client<R> {
     }
 
     /// Read and handle a single inbound frame: ack SETTINGS (applying any
-    /// `InitialWindowSize` change), apply WINDOW_UPDATEs to our send windows,
+    /// `InitialWindowSize` change), answer PINGs, apply WINDOW_UPDATEs to our send windows,
     /// replenish the peer's receive window for inbound DATA and buffer that DATA
     /// by stream. GOAWAY / RST_STREAM surface as errors via [`frame::Frame::next`].
     async fn pump(&mut self) -> Result<(), IdeviceError> {
@@ -310,10 +310,87 @@ impl<R: ReadWrite> Http2Client<R> {
                     self.inner.flush().await?;
                 }
             }
+            frame::Frame::Ping(ping) if !ping.ack => {
+                let ack = frame::PingFrame {
+                    ack: true,
+                    payload: ping.payload,
+                }
+                .serialize();
+                self.inner.write_all(&ack).await?;
+                self.inner.flush().await?;
+            }
             _ => {
-                // SETTINGS ack / HEADERS — nothing to do.
+                // SETTINGS ack / PING ack / HEADERS — nothing to do.
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAYLOAD: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    fn ping(flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0, 0, payload.len() as u8, 0x06, flags, 0, 0, 0, 0];
+        frame.extend(payload);
+        frame
+    }
+
+    fn data(stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        frame::DataFrame {
+            stream_id,
+            payload: payload.to_vec(),
+            end_stream: false,
+        }
+        .serialize()
+    }
+
+    /// A client that has written its magic, and the device's end of its socket.
+    async fn connected() -> (
+        Http2Client<tokio::io::DuplexStream>,
+        tokio::io::DuplexStream,
+    ) {
+        let (ours, mut device) = tokio::io::duplex(4096);
+        let client = Http2Client::new(ours).await.unwrap();
+        let mut magic = vec![0; HTTP2_MAGIC.len()];
+        device.read_exact(&mut magic).await.unwrap();
+        (client, device)
+    }
+
+    #[tokio::test]
+    async fn a_ping_is_answered_and_reading_goes_on() {
+        let (mut client, mut device) = connected().await;
+        device.write_all(&ping(0, &PAYLOAD)).await.unwrap();
+        device.write_all(&data(1, b"after")).await.unwrap();
+
+        assert_eq!(client.read(1).await.unwrap(), b"after");
+
+        let mut answer = [0; 17];
+        device.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer.as_slice(), ping(1, &PAYLOAD));
+    }
+
+    #[tokio::test]
+    async fn an_acknowledged_ping_is_not_answered() {
+        let (mut client, mut device) = connected().await;
+        device.write_all(&ping(1, &PAYLOAD)).await.unwrap();
+        device.write_all(&data(1, b"after")).await.unwrap();
+
+        assert_eq!(client.read(1).await.unwrap(), b"after");
+
+        // The first thing written is the WINDOW_UPDATE for the data.
+        let mut header = [0; 9];
+        device.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[3], 0x08);
+    }
+
+    #[tokio::test]
+    async fn a_ping_of_the_wrong_size_is_an_error() {
+        let (mut client, mut device) = connected().await;
+        device.write_all(&ping(0, &PAYLOAD[..4])).await.unwrap();
+        assert!(client.read(1).await.is_err());
     }
 }

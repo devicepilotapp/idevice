@@ -19,6 +19,7 @@ pub enum Frame {
     Headers(HeadersFrame),
     Data(DataFrame),
     RstStream(RstStreamFrame),
+    Ping(PingFrame),
 }
 
 impl Frame {
@@ -72,6 +73,17 @@ impl Frame {
                     settings,
                     stream_id,
                     flags,
+                })
+            }
+            0x06 => {
+                let payload = body.try_into().map_err(|_| {
+                    IdeviceError::UnexpectedResponse(
+                        "HTTP/2 ping frame body was not 8 bytes".into(),
+                    )
+                })?;
+                Self::Ping(PingFrame {
+                    ack: flags & 0x01 != 0,
+                    payload,
                 })
             }
             0x07 => {
@@ -185,6 +197,23 @@ impl HttpFrame for HeadersFrame {
 #[derive(Debug, Clone)]
 pub struct RstStreamFrame {
     pub stream_id: u32,
+}
+
+/// A connection-level liveness check. The receiver of one without `ack` must
+/// send it back with `ack` set and the same payload (RFC 7540 §6.7).
+#[derive(Debug, Clone)]
+pub struct PingFrame {
+    pub ack: bool,
+    pub payload: [u8; 8],
+}
+
+impl HttpFrame for PingFrame {
+    fn serialize(&self) -> Vec<u8> {
+        let mut res = vec![0x00, 0x00, 0x08, 0x06, u8::from(self.ack)]; // size, frame ID, flags
+        res.extend(0u32.to_be_bytes()); // always on the connection itself
+        res.extend(self.payload);
+        res
+    }
 }
 
 #[derive(Debug, Clone)]
