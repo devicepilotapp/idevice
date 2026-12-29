@@ -224,21 +224,25 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
     /// * `pid` - Process ID to kill
     ///
     /// # Returns
-    /// * `Ok(())` - If kill request was sent successfully
-    /// * `Err(IdeviceError)` - If communication fails
+    /// * `Ok(())` - Once the device has taken the request
+    /// * `Err(IdeviceError)` - If the device refuses it, or communication fails
     ///
     /// # Note
-    /// This method doesn't wait for confirmation that the process was killed.
+    /// The process may still be there for a moment after the device has answered.
     pub async fn kill_app(&mut self, pid: u64) -> Result<(), IdeviceError> {
-        self.channel
-            .call_method(
+        // The PID goes as an object: given as a plain number, the device closes the connection and kills nothing.
+        let answer = self
+            .channel
+            .call_method_with_reply(
                 "killPid:".into(),
-                Some(vec![AuxValue::U32(pid as u32)]),
-                false,
+                Some(vec![AuxValue::archived_value(Value::Integer(pid.into()))]),
             )
             .await?;
 
-        Ok(())
+        match answer.raw_data.as_deref().and_then(ns_error_reason) {
+            Some(reason) => Err(IdeviceError::InternalError(reason)),
+            None => Ok(()),
+        }
     }
 
     /// Disables memory limits for a process
@@ -368,6 +372,72 @@ mod tests {
                 launched_pid(Some(&Value::Boolean(true)), archive),
                 Err(IdeviceError::UnexpectedResponse(_))
             ));
+        }
+    }
+
+    /// Kills process 765 on a device that answers with `answer`, and returns what came of it with the argument the device was
+    /// sent.
+    async fn killed(answer: Option<Vec<u8>>) -> (Result<(), IdeviceError>, AuxValue) {
+        use crate::dvt::message::{Message, MessageHeader, PayloadHeader};
+        use tokio::io::AsyncWriteExt;
+
+        let (ours, mut device) = tokio::io::duplex(1 << 16);
+        let device = tokio::spawn(async move {
+            loop {
+                let asked = Message::from_reader(&mut device).await.unwrap();
+                let kills = asked.data == Some(Value::String("killPid:".into()));
+                let (id, channel) = (
+                    asked.message_header.identifier(),
+                    asked.message_header.channel,
+                );
+                let mut reply = Message::new(
+                    MessageHeader::new(0, 1, id, 1, channel, false),
+                    PayloadHeader::method_invocation(),
+                    None,
+                    None,
+                )
+                .serialize();
+                if let Some(archive) = answer.as_ref().filter(|_| kills) {
+                    let length = archive.len() as u32;
+                    // The length of the message, and of its payload, with the archive put after them.
+                    reply[12..16].copy_from_slice(&(16 + length).to_le_bytes());
+                    reply[40..44].copy_from_slice(&length.to_le_bytes());
+                    reply.extend(archive);
+                }
+                device.write_all(&reply).await.unwrap();
+                if kills {
+                    return asked.aux.unwrap().values.remove(0);
+                }
+            }
+        });
+        let mut client = RemoteServerClient::new(ours);
+        let result = ProcessControlClient::new(&mut client)
+            .await
+            .unwrap()
+            .kill_app(765)
+            .await;
+        (result, device.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_kill_sends_the_pid_as_an_object() {
+        let (result, sent) = killed(None).await;
+        result.unwrap();
+        let AuxValue::Array(archive) = sent else {
+            panic!("expected an archived object, got {sent:?}");
+        };
+        let pid = ns_keyed_archive::decode::from_bytes(&archive).unwrap();
+        assert_eq!(parse_u64_value(&pid), Some(765));
+    }
+
+    #[tokio::test]
+    async fn a_refused_kill_tells_the_devices_reason() {
+        let (result, _) = killed(Some(error(&[&["NSLocalizedDescription"]]))).await;
+        match result {
+            Err(IdeviceError::InternalError(reason)) => {
+                assert_eq!(reason, "NSLocalizedDescription 0")
+            }
+            other => panic!("expected the device's reason, got {other:?}"),
         }
     }
 }
